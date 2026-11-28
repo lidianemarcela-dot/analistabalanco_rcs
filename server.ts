@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 import { extractText } from 'unpdf';
@@ -641,24 +642,30 @@ function getGeminiClient(): GoogleGenAI {
 
 async function analyzeWithPrimaryGemini(
   contents: unknown,
-  timeoutMs: number
+  timeoutMs: number,
+  onStage?: (stage: string) => void
 ): Promise<{ data: Record<string, unknown>; modelUsed: string }> {
   const ai = getGeminiClient();
-  const promptConfig = {
-    systemInstruction: SYSTEM_INSTRUCTION,
-    responseMimeType: 'application/json',
-    responseSchema: analysisResponseSchema,
-    thinkingConfig: {
-      thinkingLevel: ThinkingLevel.HIGH,
-    },
-  };
 
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const modelsToTry: Array<{ name: string; thinkingLevel: ThinkingLevel }> = [
+    { name: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MEDIUM },
+    { name: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.LOW },
+  ];
   let lastError: unknown;
 
-  for (const modelName of modelsToTry) {
+  for (const { name: modelName, thinkingLevel } of modelsToTry) {
+    const promptConfig = {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      responseMimeType: 'application/json',
+      responseSchema: analysisResponseSchema,
+      thinkingConfig: {
+        thinkingLevel,
+      },
+    };
+
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        onStage?.(`Executando análise fundamentalista (${modelName})...`);
         const response = await withTimeout(
           ai.models.generateContent({
             model: modelName,
@@ -684,11 +691,12 @@ async function analyzeWithPrimaryGemini(
           message.includes('503') ||
           message.includes('RESOURCE_EXHAUSTED') ||
           message.includes('UNAVAILABLE');
+        const isTimeout = message.includes('Tempo limite excedido');
         if (isTransient && attempt === 0) {
           await new Promise((resolve) => setTimeout(resolve, 1000));
           continue;
         }
-        if (message.includes('NOT_FOUND') || message.includes('404') || isTransient) {
+        if (message.includes('NOT_FOUND') || message.includes('404') || isTransient || isTimeout) {
           break;
         }
         throw err;
@@ -1111,172 +1119,325 @@ async function startServer() {
     }
   });
 
+  interface AnalyzeInputPayload {
+    fileName: string;
+    mimeType?: string;
+    contentType: 'text' | 'base64';
+    data: string;
+    fallbackConfig?: FallbackPayloadConfig;
+  }
+
+  interface AnalysisJobRecord {
+    id: string;
+    status: 'running' | 'completed' | 'failed';
+    stage: string;
+    createdAt: number;
+    result?: Record<string, unknown>;
+    error?: string;
+  }
+
+  const analysisJobs = new Map<string, AnalysisJobRecord>();
+  const JOB_TTL_MS = 15 * 60 * 1000;
+
+  function pruneOldJobs() {
+    const cutoff = Date.now() - JOB_TTL_MS;
+    for (const [id, job] of analysisJobs.entries()) {
+      if (job.createdAt < cutoff) {
+        analysisJobs.delete(id);
+      }
+    }
+  }
+
+  function validateAnalyzeInput(rawBody: unknown): AnalyzeInputPayload {
+    const { fileName, mimeType, contentType, data, fallbackConfig } = (rawBody || {}) as {
+      fileName?: string;
+      mimeType?: string;
+      contentType?: 'text' | 'base64';
+      data?: string;
+      fallbackConfig?: FallbackPayloadConfig;
+    };
+
+    if (!fileName || !contentType || !data || typeof data !== 'string') {
+      throw Object.assign(
+        new Error('Payload inválido. Envie o arquivo ou conteúdo estruturado para análise.'),
+        { statusCode: 400 }
+      );
+    }
+
+    if (contentType !== 'text' && contentType !== 'base64') {
+      throw Object.assign(new Error('Tipo de conteúdo inválido.'), { statusCode: 400 });
+    }
+
+    if (data.length > 22_000_000) {
+      throw Object.assign(
+        new Error('O arquivo enviado excede o limite máximo permitido (aprox. 15 MB).'),
+        { statusCode: 413 }
+      );
+    }
+
+    return { fileName, mimeType, contentType, data, fallbackConfig };
+  }
+
+  async function runAnalysisPipeline(
+    input: AnalyzeInputPayload,
+    onStage?: (stage: string) => void
+  ): Promise<Record<string, unknown>> {
+    const { fileName, mimeType, contentType, data, fallbackConfig } = input;
+
+    const instructionPrompt = `Analise integralmente a demonstração financeira anexa (arquivo: "${fileName}").
+Extraia os saldos do Balanço Patrimonial, DRE e/ou Balancete para os períodos disponíveis, execute Análise Horizontal e Vertical (priorizando as contas principais e subtotais em linhasBalanco/linhasDre para manter concisão), calcule todos os indicadores fundamentalistas solicitados (retornando null se alguma conta essencial faltar e registrando o motivo em alertasDadosAusentes), classifique os 5 riscos e elabore o Resumo Técnico Executivo em 3 parágrafos, além dos Destaques Positivos e Pontos de Atenção.`;
+
+    let contents: unknown;
+    if (contentType === 'base64') {
+      contents = {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || 'application/pdf',
+              data,
+            },
+          },
+          { text: instructionPrompt },
+        ],
+      };
+    } else {
+      contents = `${instructionPrompt}\n\n--- CONTEÚDO EXTRAÍDO DO DOCUMENTO ---\n${data}`;
+    }
+
+    const timeoutSeconds = Math.min(90, Math.max(10, Number(fallbackConfig?.timeoutSeconds) || 45));
+    const timeoutMs = timeoutSeconds * 1000;
+
+    try {
+      if (fallbackConfig?.simulatePrimaryFailure) {
+        throw new Error('Simulação de falha da IA primária ativada pelo usuário.');
+      }
+
+      const primaryResult = await analyzeWithPrimaryGemini(contents, timeoutMs, onStage);
+      return {
+        ...primaryResult.data,
+        _meta: {
+          engineUsed: 'primary',
+          provider: 'Gemini',
+          model: primaryResult.modelUsed,
+          fallbackActivated: false,
+        },
+      };
+    } catch (primaryErr: unknown) {
+      const primaryReason =
+        primaryErr instanceof Error ? primaryErr.message : 'Falha na IA primária.';
+
+      const globalEnabled =
+        fallbackConfig?.globalEnabled ?? fallbackConfig?.enabled ?? false;
+
+      let chain: FallbackProviderEntryPayload[] = [];
+      if (Array.isArray(fallbackConfig?.providers)) {
+        chain = fallbackConfig.providers.filter((p) => p && p.enabled !== false);
+      } else if (fallbackConfig?.enabled) {
+        chain = [
+          {
+            id: 'legacy-openrouter',
+            label: 'OpenRouter',
+            provider: 'openrouter',
+            apiKey: fallbackConfig.apiKey,
+            model: fallbackConfig.model,
+            enabled: true,
+          },
+        ];
+      }
+
+      if (!globalEnabled || chain.length === 0) {
+        throw primaryErr;
+      }
+
+      console.warn('IA primária falhou; iniciando cadeia de fallback:', primaryReason);
+      const cachedPdfText: { value: string | null } = { value: null };
+      const attemptErrors: string[] = [];
+
+      for (let i = 0; i < chain.length; i++) {
+        const entry = chain[i];
+        const providerType: AIProviderType = entry.provider || 'openrouter';
+        const def = PROVIDER_REGISTRY[providerType];
+        if (!def) {
+          attemptErrors.push(`Slot ${i + 1}: provedor desconhecido.`);
+          continue;
+        }
+
+        const resolvedKey = resolveProviderApiKey(providerType, entry.apiKey);
+        if (!resolvedKey) {
+          attemptErrors.push(`${entry.label || def.displayName}: chave de acesso ausente.`);
+          continue;
+        }
+
+        const resolvedModel = entry.model?.trim() || def.defaultModel;
+        if (!resolvedModel || !isValidModelSlug(resolvedModel)) {
+          attemptErrors.push(`${entry.label || def.displayName}: modelo inválido.`);
+          continue;
+        }
+
+        try {
+          onStage?.(
+            `IA primária indisponível. Executando contingência ${i + 1}/${chain.length} (${entry.label || def.displayName})...`
+          );
+          const endpoint = await resolveProviderEndpoint(providerType, entry.customEndpoint);
+          const fallbackResult = await withTimeout(
+            executeProviderCompletion({
+              provider: providerType,
+              apiKey: resolvedKey,
+              model: resolvedModel,
+              endpoint,
+              fileName,
+              mimeType,
+              contentType,
+              data,
+              instructionPrompt,
+              cachedPdfText,
+            }),
+            Math.max(timeoutMs, 60_000),
+            `fallback ${def.displayName}`
+          );
+
+          return {
+            ...fallbackResult.data,
+            _meta: {
+              engineUsed: 'fallback',
+              provider: def.displayName,
+              providerLabel: entry.label || def.displayName,
+              model: fallbackResult.modelUsed,
+              fallbackActivated: true,
+              fallbackAttempt: i + 1,
+              primaryFailureReason: primaryReason,
+            },
+          };
+        } catch (fallbackErr: unknown) {
+          const errMsg =
+            fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          attemptErrors.push(`${entry.label || def.displayName}: ${errMsg}`);
+        }
+      }
+
+      throw new Error(
+        `IA primária falhou (${primaryReason}). Todas as IAs de fallback falharam: ${attemptErrors.join(' | ')}`
+      );
+    }
+  }
+
+  app.post('/api/analyze/jobs', (req: Request, res: Response) => {
+    try {
+      pruneOldJobs();
+      const input = validateAnalyzeInput(req.body);
+      const jobId = crypto.randomUUID();
+      const job: AnalysisJobRecord = {
+        id: jobId,
+        status: 'running',
+        stage: 'Iniciando análise fundamentalista...',
+        createdAt: Date.now(),
+      };
+      analysisJobs.set(jobId, job);
+
+      void runAnalysisPipeline(input, (stage) => {
+        const current = analysisJobs.get(jobId);
+        if (current && current.status === 'running') {
+          current.stage = stage;
+        }
+      })
+        .then((result) => {
+          const current = analysisJobs.get(jobId);
+          if (current) {
+            current.status = 'completed';
+            current.stage = 'Concluído';
+            current.result = result;
+          }
+        })
+        .catch((err: unknown) => {
+          const message =
+            err instanceof Error
+              ? err.message
+              : 'Falha inesperada ao processar a análise contábil.';
+          console.error('Erro em job /api/analyze/jobs:', message);
+          const current = analysisJobs.get(jobId);
+          if (current) {
+            current.status = 'failed';
+            current.error = message;
+          }
+        });
+
+      res.status(202).json({ jobId, status: job.status, stage: job.stage });
+    } catch (error: unknown) {
+      const statusCode =
+        typeof (error as { statusCode?: number })?.statusCode === 'number'
+          ? (error as { statusCode: number }).statusCode
+          : 400;
+      const message =
+        error instanceof Error ? error.message : 'Payload inválido para análise.';
+      res.status(statusCode).json({ error: message });
+    }
+  });
+
+  app.get('/api/analyze/jobs/:jobId', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawId = req.params.jobId;
+    const jobId = Array.isArray(rawId) ? rawId[0] : rawId;
+    if (!jobId || !/^[a-zA-Z0-9-]{8,64}$/.test(jobId)) {
+      res.status(400).json({ error: 'Identificador de análise inválido.' });
+      return;
+    }
+
+    const job = analysisJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Sessão de análise não encontrada ou expirada.' });
+      return;
+    }
+
+    if (job.status === 'running') {
+      res.json({ jobId: job.id, status: 'running', stage: job.stage });
+      return;
+    }
+
+    if (job.status === 'failed') {
+      analysisJobs.delete(job.id);
+      res.json({ jobId: job.id, status: 'failed', error: job.error || 'Falha ao processar análise.' });
+      return;
+    }
+
+    const result = job.result;
+    analysisJobs.delete(job.id);
+    res.json({ jobId: job.id, status: 'completed', result });
+  });
+
   app.post('/api/analyze', async (req: Request, res: Response) => {
     try {
-      const { fileName, mimeType, contentType, data, fallbackConfig } = req.body as {
-        fileName?: string;
-        mimeType?: string;
-        contentType?: 'text' | 'base64';
-        data?: string;
-        fallbackConfig?: FallbackPayloadConfig;
-      };
-
-      if (!fileName || !contentType || !data || typeof data !== 'string') {
-        res.status(400).json({ error: 'Payload inválido. Envie o arquivo ou conteúdo estruturado para análise.' });
-        return;
-      }
-
-      if (data.length > 22_000_000) {
-        res.status(413).json({ error: 'O arquivo enviado excede o limite máximo permitido (aprox. 15 MB).' });
-        return;
-      }
-
-      const instructionPrompt = `Analise integralmente a demonstração financeira anexa (arquivo: "${fileName}").
-Extraia os saldos do Balanço Patrimonial, DRE e/ou Balancete para os períodos disponíveis, execute Análise Horizontal e Vertical, calcule todos os indicadores fundamentalistas solicitados (retornando null se alguma conta essencial faltar e registrando o motivo em alertasDadosAusentes), classifique os 5 riscos e elabore o Resumo Técnico Executivo em 3 parágrafos, além dos Destaques Positivos e Pontos de Atenção.`;
-
-      let contents: unknown;
-      if (contentType === 'base64') {
-        contents = {
-          parts: [
-            {
-              inlineData: {
-                mimeType: mimeType || 'application/pdf',
-                data,
-              },
-            },
-            { text: instructionPrompt },
-          ],
-        };
-      } else {
-        contents = `${instructionPrompt}\n\n--- CONTEÚDO EXTRAÍDO DO DOCUMENTO ---\n${data}`;
-      }
-
-      const timeoutSeconds = Math.min(90, Math.max(10, Number(fallbackConfig?.timeoutSeconds) || 45));
-      const timeoutMs = timeoutSeconds * 1000;
-
-      try {
-        if (fallbackConfig?.simulatePrimaryFailure) {
-          throw new Error('Simulação de falha da IA primária ativada pelo usuário.');
-        }
-
-        const primaryResult = await analyzeWithPrimaryGemini(contents, timeoutMs);
-        res.json({
-          ...primaryResult.data,
-          _meta: {
-            engineUsed: 'primary',
-            provider: 'Gemini',
-            model: primaryResult.modelUsed,
-            fallbackActivated: false,
-          },
-        });
-        return;
-      } catch (primaryErr: unknown) {
-        const primaryReason =
-          primaryErr instanceof Error ? primaryErr.message : 'Falha na IA primária.';
-
-        const globalEnabled =
-          fallbackConfig?.globalEnabled ?? fallbackConfig?.enabled ?? false;
-
-        // Build ordered fallback chain (new multi-provider array or legacy single entry)
-        let chain: FallbackProviderEntryPayload[] = [];
-        if (Array.isArray(fallbackConfig?.providers)) {
-          chain = fallbackConfig.providers.filter((p) => p && p.enabled !== false);
-        } else if (fallbackConfig?.enabled) {
-          chain = [
-            {
-              id: 'legacy-openrouter',
-              label: 'OpenRouter',
-              provider: 'openrouter',
-              apiKey: fallbackConfig.apiKey,
-              model: fallbackConfig.model,
-              enabled: true,
-            },
-          ];
-        }
-
-        if (!globalEnabled || chain.length === 0) {
-          throw primaryErr;
-        }
-
-        console.warn('IA primária falhou; iniciando cadeia de fallback:', primaryReason);
-        const cachedPdfText: { value: string | null } = { value: null };
-        const attemptErrors: string[] = [];
-
-        for (let i = 0; i < chain.length; i++) {
-          const entry = chain[i];
-          const providerType: AIProviderType = entry.provider || 'openrouter';
-          const def = PROVIDER_REGISTRY[providerType];
-          if (!def) {
-            attemptErrors.push(`Slot ${i + 1}: provedor desconhecido.`);
-            continue;
-          }
-
-          const resolvedKey = resolveProviderApiKey(providerType, entry.apiKey);
-          if (!resolvedKey) {
-            attemptErrors.push(`${entry.label || def.displayName}: chave de acesso ausente.`);
-            continue;
-          }
-
-          const resolvedModel = entry.model?.trim() || def.defaultModel;
-          if (!resolvedModel || !isValidModelSlug(resolvedModel)) {
-            attemptErrors.push(`${entry.label || def.displayName}: modelo inválido.`);
-            continue;
-          }
-
-          try {
-            const endpoint = await resolveProviderEndpoint(providerType, entry.customEndpoint);
-            const fallbackResult = await withTimeout(
-              executeProviderCompletion({
-                provider: providerType,
-                apiKey: resolvedKey,
-                model: resolvedModel,
-                endpoint,
-                fileName,
-                mimeType,
-                contentType,
-                data,
-                instructionPrompt,
-                cachedPdfText,
-              }),
-              Math.max(timeoutMs, 60_000),
-              `fallback ${def.displayName}`
-            );
-
-            res.json({
-              ...fallbackResult.data,
-              _meta: {
-                engineUsed: 'fallback',
-                provider: def.displayName,
-                providerLabel: entry.label || def.displayName,
-                model: fallbackResult.modelUsed,
-                fallbackActivated: true,
-                fallbackAttempt: i + 1,
-                primaryFailureReason: primaryReason,
-              },
-            });
-            return;
-          } catch (fallbackErr: unknown) {
-            const errMsg =
-              fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-            attemptErrors.push(`${entry.label || def.displayName}: ${errMsg}`);
-          }
-        }
-
-        throw new Error(
-          `IA primária falhou (${primaryReason}). Todas as IAs de fallback falharam: ${attemptErrors.join(' | ')}`
-        );
-      }
+      const input = validateAnalyzeInput(req.body);
+      const result = await runAnalysisPipeline(input);
+      res.json(result);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Falha inesperada ao processar a análise contábil.';
       console.error('Erro em /api/analyze:', message);
 
-      let status = 500;
+      let status =
+        typeof (error as { statusCode?: number })?.statusCode === 'number'
+          ? (error as { statusCode: number }).statusCode
+          : 500;
       if (message.includes('API_KEY_INVALID') || message.includes('400')) status = 400;
       if (message.includes('PERMISSION_DENIED') || message.includes('403')) status = 403;
       if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) status = 429;
 
       res.status(status).json({ error: message });
     }
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    const errObj = err as { status?: number; type?: string; message?: string };
+    const status =
+      errObj?.type === 'entity.too.large'
+        ? 413
+        : typeof errObj?.status === 'number'
+          ? errObj.status
+          : 500;
+    const message =
+      status === 413
+        ? 'O arquivo enviado excede o limite máximo permitido (aprox. 15 MB).'
+        : errObj?.message || 'Erro interno ao processar requisição na API.';
+    res.status(status).json({ error: message });
   });
 
   if (process.env.NODE_ENV !== 'production') {

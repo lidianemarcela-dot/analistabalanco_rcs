@@ -8,6 +8,7 @@ import { TabSimulador } from './components/TabSimulador';
 import { TabFallbackConfig } from './components/TabFallbackConfig';
 import { StatementsModal } from './components/StatementsModal';
 import { parseFinancialFile } from './utils/fileParser';
+import { parseJsonResponse } from './utils/http';
 import { SAMPLE_COMPANY_ANALYSIS } from './data/sampleStatement';
 import type {
   ActiveTab,
@@ -168,6 +169,14 @@ export default function App() {
 
   const handleFileSelected = async (file: File) => {
     setError(null);
+
+    if (file.size > 15 * 1024 * 1024) {
+      setError(
+        'O arquivo excede o limite de 15 MB. Envie uma versão mais leve ou extraia apenas as páginas das demonstrações financeiras.'
+      );
+      return;
+    }
+
     setIsLoading(true);
     setLoadingStage('Lendo e estruturando o documento contábil...');
 
@@ -183,13 +192,13 @@ export default function App() {
 
       setLoadingStage(
         activeReadyCount > 0
-          ? `Executando análise fundamentalista (${activeReadyCount} ${
+          ? `Enviando para análise (${activeReadyCount} ${
               activeReadyCount === 1 ? 'IA de contingência ativa' : 'IAs de contingência ativas'
             })...`
-          : 'Executando análise horizontal/vertical, indicadores e diagnóstico fundamentalista...'
+          : 'Enviando demonstração para o motor de análise...'
       );
 
-      const response = await fetch('/api/analyze', {
+      const startResponse = await fetch('/api/analyze/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -211,16 +220,87 @@ export default function App() {
         }),
       });
 
-      const body = await response.json();
+      const startParsed = await parseJsonResponse<{
+        jobId?: string;
+        status?: string;
+        stage?: string;
+      }>(startResponse);
 
-      if (!response.ok) {
+      if (!startParsed.ok || !startParsed.data?.jobId) {
         throw new Error(
-          body?.error || 'Falha na comunicação com o motor de análise.'
+          startParsed.errorMessage || 'Falha ao iniciar a análise no servidor.'
         );
       }
 
-      setAnalysis(body as FinancialAnalysisResult);
-      setActiveTab('resumo');
+      const jobId = startParsed.data.jobId;
+      if (startParsed.data.stage) {
+        setLoadingStage(startParsed.data.stage);
+      }
+
+      const maxWaitMs = 240_000;
+      const startedAt = Date.now();
+      let consecutivePollErrors = 0;
+
+      while (Date.now() - startedAt < maxWaitMs) {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+
+        const pollResponse = await fetch(`/api/analyze/jobs/${encodeURIComponent(jobId)}`, {
+          cache: 'no-store',
+        });
+
+        const pollParsed = await parseJsonResponse<{
+          status?: 'running' | 'completed' | 'failed';
+          stage?: string;
+          result?: FinancialAnalysisResult;
+          error?: string;
+        }>(pollResponse);
+
+        if (!pollParsed.ok || !pollParsed.data) {
+          consecutivePollErrors += 1;
+          if (pollResponse.status === 404 || consecutivePollErrors >= 4) {
+            throw new Error(
+              pollParsed.errorMessage || 'Acompanhamento da análise interrompido.'
+            );
+          }
+          continue;
+        }
+
+        consecutivePollErrors = 0;
+        const jobData = pollParsed.data;
+
+        if (jobData.stage) {
+          setLoadingStage(jobData.stage);
+        }
+
+        if (jobData.status === 'failed') {
+          throw new Error(
+            jobData.error || 'Não foi possível concluir a análise do balanço.'
+          );
+        }
+
+        if (jobData.status === 'completed') {
+          const result = jobData.result;
+          if (
+            !result ||
+            !result.auditoriaDados ||
+            !result.saldosBalanco ||
+            !result.saldosDre ||
+            !result.resumoExecutivo ||
+            !result.indicadores
+          ) {
+            throw new Error(
+              'O retorno da análise veio incompleto. Tente reenviar o arquivo ou usar outro modelo na aba Fallback IA.'
+            );
+          }
+          setAnalysis(result);
+          setActiveTab('resumo');
+          return;
+        }
+      }
+
+      throw new Error(
+        'A análise excedeu o tempo máximo de espera. Tente novamente ou reduza o tamanho do arquivo.'
+      );
     } catch (err: unknown) {
       const message =
         err instanceof Error

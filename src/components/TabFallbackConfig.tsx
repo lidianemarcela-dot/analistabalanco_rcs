@@ -17,6 +17,7 @@ import type {
   FallbackProviderEntry,
   FallbackSettings,
 } from '../types/financial';
+import { parseJsonResponse } from '../utils/http';
 
 interface TabFallbackConfigProps {
   settings: FallbackSettings;
@@ -202,16 +203,19 @@ export const TabFallbackConfig: React.FC<TabFallbackConfigProps> = ({
           customEndpoint: entry.customEndpoint?.trim() || undefined,
         }),
       });
-      const data = (await response.json()) as {
+      const parsed = await parseJsonResponse<{
         ok?: boolean;
         model?: string;
         providerName?: string;
         latencyMs?: number;
         error?: string;
-      };
-      if (!response.ok || !data.ok) {
-        throw new Error(data.error || 'Falha ao validar conexão com o provedor.');
+      }>(response);
+      if (!parsed.ok || !parsed.data?.ok) {
+        throw new Error(
+          parsed.errorMessage || 'Falha ao validar conexão com o provedor.'
+        );
       }
+      const data = parsed.data;
       setTestResults((prev) => ({
         ...prev,
         [entry.id]: {
